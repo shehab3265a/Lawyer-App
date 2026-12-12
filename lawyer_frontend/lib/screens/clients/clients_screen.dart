@@ -1,9 +1,10 @@
-import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
-import '../../config.dart';
 import '../../data/data_repository.dart';
+import '../../data/data_store.dart';
+import '../../data/sync_service.dart';
 import '../../widgets/offline_banner.dart';
 
 class ClientsScreen extends StatefulWidget {
@@ -14,8 +15,6 @@ class ClientsScreen extends StatefulWidget {
 }
 
 class _ClientsScreenState extends State<ClientsScreen> {
-  static String get _baseUrl => '${AppConfig.baseUrl}/clients';
-
   final TextEditingController _searchController = TextEditingController();
 
   List<Map<String, dynamic>> _clients = [];
@@ -28,13 +27,20 @@ class _ClientsScreenState extends State<ClientsScreen> {
   @override
   void initState() {
     super.initState();
+    SyncService.dataVersion.addListener(_onDataChanged);
     _loadClients();
   }
 
   @override
   void dispose() {
+    SyncService.dataVersion.removeListener(_onDataChanged);
     _searchController.dispose();
     super.dispose();
+  }
+
+  // بيتنادى لما بيانات اتغيّرت (حفظ محلي أو مزامنة)
+  void _onDataChanged() {
+    if (mounted) _loadClients();
   }
 
   void _showMessage(String message) {
@@ -53,13 +59,20 @@ class _ClientsScreenState extends State<ClientsScreen> {
     return error.toString().replaceFirst('Exception: ', '');
   }
 
-  bool _blockIfOffline() {
-    if (!_fromCache) return false;
-
-    _showMessage(
-      'أنت غير متصل بالخادم. الإضافة والتعديل والحذف تحتاج اتصالًا، جرّب بعد عودة الاتصال.',
-    );
-    return true;
+  void _showOutcome(SubmitResult result, String successText) {
+    switch (result.status) {
+      case SubmitStatus.synced:
+        _showMessage(successText);
+        break;
+      case SubmitStatus.queued:
+        _showMessage(
+          'تم الحفظ على الجهاز، وهيتبعت للخادم أول ما الاتصال يرجع.',
+        );
+        break;
+      case SubmitStatus.rejected:
+        _showMessage(result.message ?? 'لم يتم تنفيذ العملية');
+        break;
+    }
   }
 
   Future<void> _loadClients() async {
@@ -114,8 +127,6 @@ class _ClientsScreenState extends State<ClientsScreen> {
   }
 
   Future<void> _showAddClientDialog() async {
-    if (_blockIfOffline()) return;
-
     final result = await showDialog<Map<String, String>>(
       context: context,
       builder: (_) => const _ClientDialog(),
@@ -125,39 +136,22 @@ class _ClientsScreenState extends State<ClientsScreen> {
 
     setState(() => _isSaving = true);
 
-    try {
-      final response = await http
-          .post(
-            Uri.parse(_baseUrl),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'fullName': result['name'],
-              'email': result['email'],
-              'phone': result['phone'],
-              'address': result['address'],
-              'notes': '',
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+    final outcome = await DataStore.createClient({
+      'fullName': result['name'],
+      'email': result['email'],
+      'phone': result['phone'],
+      'address': result['address'],
+      'notes': '',
+    });
 
-      if (response.statusCode != 201 && response.statusCode != 200) {
-        throw Exception('فشلت إضافة العميل (${response.statusCode})');
-      }
+    if (mounted) setState(() => _isSaving = false);
 
-      await _loadClients();
-      _showMessage('تمت إضافة العميل بنجاح');
-    } catch (error) {
-      _showMessage(_errorText(error));
-    } finally {
-      if (mounted) setState(() => _isSaving = false);
-    }
+    _showOutcome(outcome, 'تمت إضافة العميل بنجاح');
   }
 
   Future<void> _showEditClientDialog(
     Map<String, dynamic> client,
   ) async {
-    if (_blockIfOffline()) return;
-
     final result = await showDialog<Map<String, String>>(
       context: context,
       builder: (_) => _ClientDialog(client: {
@@ -172,39 +166,25 @@ class _ClientsScreenState extends State<ClientsScreen> {
 
     setState(() => _isSaving = true);
 
-    try {
-      final response = await http
-          .put(
-            Uri.parse('$_baseUrl/${client['id']}'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'fullName': result['name'],
-              'email': result['email'],
-              'phone': result['phone'],
-              'address': result['address'],
-              'notes': client['notes'] ?? '',
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+    final outcome = await DataStore.updateClient(
+      (client['id'] as num).toInt(),
+      {
+        'fullName': result['name'],
+        'email': result['email'],
+        'phone': result['phone'],
+        'address': result['address'],
+        'notes': client['notes'] ?? '',
+      },
+    );
 
-      if (response.statusCode != 200 && response.statusCode != 204) {
-        throw Exception('فشل تعديل العميل (${response.statusCode})');
-      }
+    if (mounted) setState(() => _isSaving = false);
 
-      await _loadClients();
-      _showMessage('تم تعديل بيانات العميل بنجاح');
-    } catch (error) {
-      _showMessage(_errorText(error));
-    } finally {
-      if (mounted) setState(() => _isSaving = false);
-    }
+    _showOutcome(outcome, 'تم تعديل بيانات العميل بنجاح');
   }
 
   Future<void> _confirmDeleteClient(
     Map<String, dynamic> client,
   ) async {
-    if (_blockIfOffline()) return;
-
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) {
@@ -235,28 +215,13 @@ class _ClientsScreenState extends State<ClientsScreen> {
 
     setState(() => _isSaving = true);
 
-    try {
-      final response = await http
-          .delete(Uri.parse('$_baseUrl/${client['id']}'))
-          .timeout(const Duration(seconds: 15));
+    final outcome = await DataStore.deleteClient(
+      (client['id'] as num).toInt(),
+    );
 
-      if (response.statusCode == 409) {
-        throw Exception(
-          'لا يمكن حذف العميل لأن لديه قضايا مرتبطة. احذف قضاياه أولًا.',
-        );
-      }
+    if (mounted) setState(() => _isSaving = false);
 
-      if (response.statusCode != 204 && response.statusCode != 200) {
-        throw Exception('فشل حذف العميل (${response.statusCode})');
-      }
-
-      await _loadClients();
-      _showMessage('تم حذف العميل بنجاح');
-    } catch (error) {
-      _showMessage(_errorText(error));
-    } finally {
-      if (mounted) setState(() => _isSaving = false);
-    }
+    _showOutcome(outcome, 'تم حذف العميل بنجاح');
   }
 
   @override
@@ -318,7 +283,11 @@ class _ClientsScreenState extends State<ClientsScreen> {
                         ],
                       ),
                       const SizedBox(height: 24),
-                      if (_fromCache) OfflineBanner(savedAt: _cacheTime),
+                      OfflineBanner(
+                        isOffline: _fromCache,
+                        savedAt: _cacheTime,
+                        canEditOffline: true,
+                      ),
                       Card(
                         color: Colors.white,
                         elevation: 1,

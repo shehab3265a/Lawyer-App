@@ -1,11 +1,10 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 
-import '../../config.dart';
 import '../../data/data_repository.dart';
+import '../../data/data_store.dart';
+import '../../data/sync_service.dart';
 import '../../widgets/offline_banner.dart';
+
 // القيم المسموحة في الداتا بيز (chk_appointments_status):
 // SCHEDULED / COMPLETED / CANCELLED
 String _statusToArabic(dynamic status) {
@@ -64,8 +63,6 @@ class AppointmentsScreen extends StatefulWidget {
 }
 
 class _AppointmentsScreenState extends State<AppointmentsScreen> {
-  static String get _baseUrl => AppConfig.baseUrl;
-
   final TextEditingController _searchController = TextEditingController();
 
   List<Map<String, dynamic>> _appointments = [];
@@ -79,23 +76,20 @@ class _AppointmentsScreenState extends State<AppointmentsScreen> {
   @override
   void initState() {
     super.initState();
+    SyncService.dataVersion.addListener(_onDataChanged);
     _loadData();
   }
 
   @override
   void dispose() {
+    SyncService.dataVersion.removeListener(_onDataChanged);
     _searchController.dispose();
     super.dispose();
   }
 
-  bool _blockIfOffline() {
-    if (!_fromCache) return false;
-
-    _showMessage(
-      'أنت غير متصل بالخادم. الإضافة والتعديل والحذف تحتاج اتصالًا، جرّب بعد عودة الاتصال.',
-      isError: true,
-    );
-    return true;
+  // بيتنادى لما بيانات اتغيّرت (حفظ محلي أو مزامنة)
+  void _onDataChanged() {
+    if (mounted) _loadData();
   }
 
   Future<void> _loadData() async {
@@ -206,11 +200,25 @@ class _AppointmentsScreenState extends State<AppointmentsScreen> {
     }).toList();
   }
 
+  void _showOutcome(SubmitResult result, String successText) {
+    switch (result.status) {
+      case SubmitStatus.synced:
+        _showMessage(successText);
+        break;
+      case SubmitStatus.queued:
+        _showMessage(
+          'تم الحفظ على الجهاز، وهيتبعت للخادم أول ما الاتصال يرجع.',
+        );
+        break;
+      case SubmitStatus.rejected:
+        _showMessage(result.message ?? 'لم يتم تنفيذ العملية', isError: true);
+        break;
+    }
+  }
+
   Future<void> _showAppointmentDialog({
     Map<String, dynamic>? existingAppointment,
   }) async {
-    if (_blockIfOffline()) return;
-
     if (_cases.isEmpty) {
       _showMessage('أضف قضية أولًا قبل تسجيل موعد', isError: true);
       return;
@@ -231,43 +239,21 @@ class _AppointmentsScreenState extends State<AppointmentsScreen> {
     final caseId = result['caseId'] as int;
     result.remove('caseId');
 
-    try {
-      final uri = Uri.parse(
-        isEditing
-            ? '$_baseUrl/appointments/${existingAppointment['id']}'
-            : '$_baseUrl/appointments',
-      ).replace(queryParameters: {'caseId': caseId.toString()});
+    final outcome = isEditing
+        ? await DataStore.updateAppointment(
+            (existingAppointment['id'] as num).toInt(),
+            result,
+            caseId: caseId,
+          )
+        : await DataStore.createAppointment(result, caseId: caseId);
 
-      final headers = {'Content-Type': 'application/json'};
-      final body = jsonEncode(result);
-
-      final response = isEditing
-          ? await http
-                .put(uri, headers: headers, body: body)
-                .timeout(const Duration(seconds: 15))
-          : await http
-                .post(uri, headers: headers, body: body)
-                .timeout(const Duration(seconds: 15));
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        await _loadData();
-        _showMessage(
-          isEditing ? 'تم تعديل الموعد بنجاح' : 'تمت إضافة الموعد بنجاح',
-        );
-      } else {
-        _showMessage(
-          'فشل حفظ الموعد (${response.statusCode}): ${response.body}',
-          isError: true,
-        );
-      }
-    } catch (_) {
-      _showMessage('تعذر الاتصال بالخادم أثناء حفظ الموعد', isError: true);
-    }
+    _showOutcome(
+      outcome,
+      isEditing ? 'تم تعديل الموعد بنجاح' : 'تمت إضافة الموعد بنجاح',
+    );
   }
 
   Future<void> _confirmDelete(Map<String, dynamic> appointment) async {
-    if (_blockIfOffline()) return;
-
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => Directionality(
@@ -294,23 +280,11 @@ class _AppointmentsScreenState extends State<AppointmentsScreen> {
 
     if (confirmed != true || !mounted) return;
 
-    try {
-      final response = await http
-          .delete(Uri.parse('$_baseUrl/appointments/${appointment['id']}'))
-          .timeout(const Duration(seconds: 15));
+    final outcome = await DataStore.deleteAppointment(
+      (appointment['id'] as num).toInt(),
+    );
 
-      if (response.statusCode == 204 || response.statusCode == 200) {
-        await _loadData();
-        _showMessage('تم حذف الموعد');
-      } else {
-        _showMessage(
-          'فشل حذف الموعد (${response.statusCode}): ${response.body}',
-          isError: true,
-        );
-      }
-    } catch (_) {
-      _showMessage('تعذر الاتصال بالخادم أثناء حذف الموعد', isError: true);
-    }
+    _showOutcome(outcome, 'تم حذف الموعد');
   }
 
   Color _statusColor(String status) {
@@ -515,7 +489,11 @@ class _AppointmentsScreenState extends State<AppointmentsScreen> {
                           style: TextStyle(color: Colors.grey, fontSize: 15),
                         ),
                         const SizedBox(height: 24),
-                        if (_fromCache) OfflineBanner(savedAt: _cacheTime),
+                        OfflineBanner(
+                          isOffline: _fromCache,
+                          savedAt: _cacheTime,
+                          canEditOffline: true,
+                        ),
                         TextField(
                           controller: _searchController,
                           onChanged: (_) => setState(() {}),

@@ -1,10 +1,8 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 
-import '../../config.dart';
 import '../../data/data_repository.dart';
+import '../../data/data_store.dart';
+import '../../data/sync_service.dart';
 import '../../widgets/offline_banner.dart';
 
 class CasesScreen extends StatefulWidget {
@@ -17,8 +15,6 @@ class CasesScreen extends StatefulWidget {
 }
 
 class _CasesScreenState extends State<CasesScreen> {
-  static String get _baseUrl => AppConfig.baseUrl;
-
   final TextEditingController _searchController = TextEditingController();
 
   List<Map<String, dynamic>> _cases = [];
@@ -32,23 +28,20 @@ class _CasesScreenState extends State<CasesScreen> {
   @override
   void initState() {
     super.initState();
+    SyncService.dataVersion.addListener(_onDataChanged);
     _loadData();
   }
 
   @override
   void dispose() {
+    SyncService.dataVersion.removeListener(_onDataChanged);
     _searchController.dispose();
     super.dispose();
   }
 
-  bool _blockIfOffline() {
-    if (!_fromCache) return false;
-
-    _showMessage(
-      'أنت غير متصل بالخادم. الإضافة والتعديل والحذف تحتاج اتصالًا، جرّب بعد عودة الاتصال.',
-      isError: true,
-    );
-    return true;
+  // بيتنادى لما بيانات اتغيّرت (حفظ محلي أو مزامنة)
+  void _onDataChanged() {
+    if (mounted) _loadData();
   }
 
   Future<void> _loadData() async {
@@ -149,9 +142,23 @@ class _CasesScreenState extends State<CasesScreen> {
     );
   }
 
-  Future<void> _showCaseDialog({Map<String, dynamic>? existingCase}) async {
-    if (_blockIfOffline()) return;
+  void _showOutcome(SubmitResult result, String successText) {
+    switch (result.status) {
+      case SubmitStatus.synced:
+        _showMessage(successText);
+        break;
+      case SubmitStatus.queued:
+        _showMessage(
+          'تم الحفظ على الجهاز، وهيتبعت للخادم أول ما الاتصال يرجع.',
+        );
+        break;
+      case SubmitStatus.rejected:
+        _showMessage(result.message ?? 'لم يتم تنفيذ العملية', isError: true);
+        break;
+    }
+  }
 
+  Future<void> _showCaseDialog({Map<String, dynamic>? existingCase}) async {
     if (_clients.isEmpty) {
       _showMessage('أضف عميلًا أولًا قبل تسجيل قضية', isError: true);
       return;
@@ -182,58 +189,26 @@ class _CasesScreenState extends State<CasesScreen> {
     final clientId = result['clientId'] as int;
     result.remove('clientId');
 
-    try {
-      final uri = isEditing
-          ? Uri.parse('$_baseUrl/cases/${existingCase['id']}').replace(
-              queryParameters: {
-                'clientId': clientId.toString(),
-                'lawyerId': widget.lawyerId.toString(),
-              },
-            )
-          : Uri.parse('$_baseUrl/cases').replace(
-              queryParameters: {
-                'clientId': clientId.toString(),
-                'lawyerId': widget.lawyerId.toString(),
-              },
-            );
+    final outcome = isEditing
+        ? await DataStore.updateCase(
+            (existingCase['id'] as num).toInt(),
+            result,
+            clientId: clientId,
+            lawyerId: widget.lawyerId,
+          )
+        : await DataStore.createCase(
+            result,
+            clientId: clientId,
+            lawyerId: widget.lawyerId,
+          );
 
-      final response = isEditing
-          ? await http
-                .put(
-                  uri,
-                  headers: {'Content-Type': 'application/json'},
-                  body: jsonEncode(result),
-                )
-                .timeout(const Duration(seconds: 15))
-          : await http
-                .post(
-                  uri,
-                  headers: {'Content-Type': 'application/json'},
-                  body: jsonEncode(result),
-                )
-                .timeout(const Duration(seconds: 15));
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        await _loadData();
-        _showMessage(
-          isEditing ? 'تم تعديل القضية بنجاح' : 'تمت إضافة القضية بنجاح',
-        );
-      } else if (response.statusCode == 409) {
-        _showMessage('رقم القضية مستخدم بالفعل', isError: true);
-      } else {
-        _showMessage(
-          'فشل حفظ القضية (${response.statusCode}): ${response.body}',
-          isError: true,
-        );
-      }
-    } catch (_) {
-      _showMessage('تعذر الاتصال بالخادم أثناء حفظ القضية', isError: true);
-    }
+    _showOutcome(
+      outcome,
+      isEditing ? 'تم تعديل القضية بنجاح' : 'تمت إضافة القضية بنجاح',
+    );
   }
 
   Future<void> _confirmDelete(Map<String, dynamic> legalCase) async {
-    if (_blockIfOffline()) return;
-
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) {
@@ -262,28 +237,11 @@ class _CasesScreenState extends State<CasesScreen> {
 
     if (confirmed != true || !mounted) return;
 
-    try {
-      final response = await http
-          .delete(Uri.parse('$_baseUrl/cases/${legalCase['id']}'))
-          .timeout(const Duration(seconds: 15));
+    final outcome = await DataStore.deleteCase(
+      (legalCase['id'] as num).toInt(),
+    );
 
-      if (response.statusCode == 204 || response.statusCode == 200) {
-        await _loadData();
-        _showMessage('تم حذف القضية');
-      } else if (response.statusCode == 409) {
-        _showMessage(
-          'لا يمكن حذف القضية لأن لها مواعيد مرتبطة. احذف مواعيدها أولًا.',
-          isError: true,
-        );
-      } else {
-        _showMessage(
-          'فشل حذف القضية (${response.statusCode}): ${response.body}',
-          isError: true,
-        );
-      }
-    } catch (_) {
-      _showMessage('تعذر الاتصال بالخادم أثناء حذف القضية', isError: true);
-    }
+    _showOutcome(outcome, 'تم حذف القضية');
   }
 
   Color _statusColor(String status) {
@@ -489,7 +447,11 @@ class _CasesScreenState extends State<CasesScreen> {
                           style: TextStyle(color: Colors.grey, fontSize: 15),
                         ),
                         const SizedBox(height: 24),
-                        if (_fromCache) OfflineBanner(savedAt: _cacheTime),
+                        OfflineBanner(
+                          isOffline: _fromCache,
+                          savedAt: _cacheTime,
+                          canEditOffline: true,
+                        ),
                         TextField(
                           controller: _searchController,
                           onChanged: (_) => setState(() {}),

@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../data/data_repository.dart';
 import '../../data/local_cache.dart';
+import '../../data/sync_service.dart';
 import '../../services/session_service.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/offline_banner.dart';
@@ -29,8 +32,41 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   int _index = 0;
+  Timer? _syncTimer;
+
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addObserver(this);
+
+    // نعرف حالة الطابور، ونرفع أي تغييرات معلّقة من الجلسة اللي فاتت
+    SyncService.refreshStatus();
+    SyncService.syncIfNeeded(force: true);
+
+    // محاولة رفع كل 30 ثانية لو فيه تغييرات معلّقة
+    _syncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      SyncService.syncIfNeeded(force: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // لما المحامي يرجع للتطبيق نحاول نرفع التغييرات المعلّقة
+    if (state == AppLifecycleState.resumed) {
+      SyncService.syncIfNeeded(force: true);
+    }
+  }
 
   void _goTo(int index) {
     if (index == _index) return;
@@ -141,7 +177,19 @@ class _HomeTabState extends State<_HomeTab> {
   @override
   void initState() {
     super.initState();
+    SyncService.dataVersion.addListener(_onDataChanged);
     _load();
+  }
+
+  @override
+  void dispose() {
+    SyncService.dataVersion.removeListener(_onDataChanged);
+    super.dispose();
+  }
+
+  // بيتنادى لما بيانات اتغيّرت (حفظ محلي أو مزامنة)
+  void _onDataChanged() {
+    if (mounted) _load();
   }
 
   Future<void> _load() async {
@@ -303,7 +351,11 @@ class _HomeTabState extends State<_HomeTab> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (_fromCache) OfflineBanner(savedAt: _cacheTime),
+                  OfflineBanner(
+                    isOffline: _fromCache,
+                    savedAt: _cacheTime,
+                    canEditOffline: true,
+                  ),
                   if (_error != null) _buildErrorBanner(),
                   _sectionHeader(
                     'المواعيد القادمة',
@@ -743,13 +795,26 @@ class _MoreTab extends StatelessWidget {
   const _MoreTab({required this.fullName, required this.email});
 
   Future<void> _confirmLogout(BuildContext context) async {
+    // نحاول نرفع أي تغييرات معلّقة قبل الخروج
+    await SyncService.syncIfNeeded(force: true);
+    await SyncService.refreshStatus();
+
+    final unsynced =
+        SyncService.status.value.pending + SyncService.status.value.failed;
+
+    if (!context.mounted) return;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
           title: const Text('تسجيل الخروج'),
-          content: const Text('هل تريد تسجيل الخروج من التطبيق؟'),
+          content: Text(
+            unsynced > 0
+                ? 'يوجد $unsynced تغيير لم يُرفع للخادم بعد، وهيتمسح لو سجّلت الخروج دلوقتي. هل تريد الخروج؟'
+                : 'هل تريد تسجيل الخروج من التطبيق؟',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
@@ -771,7 +836,7 @@ class _MoreTab extends StatelessWidget {
 
     // تسجيل الخروج بيمسح "تذكرني"
     await SessionService.clear();
-    await LocalCache.clear();
+    await LocalCache.clearAll();
 
     if (!context.mounted) return;
 
